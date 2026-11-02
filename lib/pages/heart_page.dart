@@ -20,18 +20,9 @@ class HeartPage extends StatefulWidget {
 }
 
 class _HeartPageState extends State<HeartPage> {
-  // ============================================================
-  // SERVICES
-  // ============================================================
-
-  final HeartBluetoothService btService =
-      HeartBluetoothService();
+  final HeartBluetoothService btService = HeartBluetoothService();
 
   final ApiService apiService = ApiService();
-
-  // ============================================================
-  // DADOS DA COLETA
-  // ============================================================
 
   List<int> heartRates = [];
   List<DateTime> timestamps = [];
@@ -39,14 +30,10 @@ class _HeartPageState extends State<HeartPage> {
   int currentBpm = 0;
 
   DateTime? startTime;
-
-  // ============================================================
-  // ESTADO DA INTERFACE
-  // ============================================================
-
   String status = "Desconectado";
 
   bool scanning = false;
+  bool connecting = false;
   bool connected = false;
   bool collecting = false;
 
@@ -54,242 +41,219 @@ class _HeartPageState extends State<HeartPage> {
 
   StreamSubscription<List<ScanResult>>? scanSubscription;
 
-  // ============================================================
-  // DADOS DO PARTICIPANTE
-  // ============================================================
-
-  final TextEditingController nameController =
-      TextEditingController();
-
-  final TextEditingController sectionController =
-      TextEditingController();
+  final TextEditingController nameController = TextEditingController();
 
   String? selectedFobia;
 
-  // ============================================================
-  // SESSÃO DA API
-  // ============================================================
-
   int? activeSessionId;
-
-  // ============================================================
-  // BUFFER DE FREQUÊNCIA CARDÍACA
-  // ============================================================
 
   final List<Map<String, dynamic>> heartRateBuffer = [];
 
-  // ============================================================
-  // FILA DE LOTES PARA ENVIO
-  // ============================================================
-
-  final Queue<List<Map<String, dynamic>>>
-      _heartRateQueue =
+  final Queue<List<Map<String, dynamic>>> _heartRateQueue =
       Queue<List<Map<String, dynamic>>>();
 
   bool _sendingHeartRates = false;
 
-  // ============================================================
-  // PERMISSÕES
-  // ============================================================
-
   Future<bool> requestPermissions() async {
-    Map<Permission, PermissionStatus> statuses =
+    final Map<Permission, PermissionStatus> statuses =
         await [
-      Permission.bluetoothScan,
-      Permission.bluetoothConnect,
-      Permission.location,
-    ].request();
+          Permission.bluetoothScan,
+          Permission.bluetoothConnect,
+          Permission.location,
+        ].request();
 
-    return statuses.values.every(
-      (status) => status.isGranted,
-    );
+    return statuses.values.every((status) => status.isGranted);
   }
-
-  // ============================================================
-  // BLUETOOTH - SCAN
-  // ============================================================
 
   Future<void> startScan() async {
-    if (nameController.text.isEmpty ||
-        sectionController.text.isEmpty ||
-        selectedFobia == null) {
+    if (nameController.text.trim().isEmpty) {
       setState(() {
-        status =
-            "Preencha nome, seção e fobia antes de iniciar";
+        status = "Preencha o nome do usuário antes de iniciar";
       });
       return;
     }
 
-    if (!await requestPermissions()) {
-      setState(() {
-        status = "Permissões negadas";
-      });
-      return;
-    }
+    if (scanning || connecting || connected) return;
 
-    await FlutterBluePlus.stopScan();
-    await scanSubscription?.cancel();
-
-    setState(() {
-      scanning = true;
-      devices.clear();
-      status = "Buscando cinta cardíaca...";
-      startTime = DateTime.now();
-    });
-
-    scanSubscription =
-        FlutterBluePlus.scanResults.listen(
-      (results) {
-        print("=================================");
-        print("SCAN RESULTS: ${results.length}");
-        print("=================================");
-
-        for (final r in results) {
-          print(
-            "DEVICE: ${r.device.platformName} | "
-            "ID: ${r.device.remoteId} | "
-            "RSSI: ${r.rssi}",
-          );
-
-          print(
-            "SERVICES: "
-            "${r.advertisementData.serviceUuids}",
-          );
-        }
-
-        final filtered = results.where((r) {
-          final name =
-              r.device.platformName.toLowerCase();
-
-          // Filtra pelo nome da HS500
-          final byName =
-              name.contains("27451") ||
-              name.contains("hs500");
-
-          // Filtra pelo serviço Heart Rate (180D)
-          final byHeartRate =
-              r.advertisementData.serviceUuids.any(
-            (uuid) => uuid
-                .toString()
-                .toLowerCase()
-                .contains("180d"),
-          );
-
-          return byName || byHeartRate;
-        }).toList();
-
-        print(
-          "DISPOSITIVOS FILTRADOS: "
-          "${filtered.length}",
-        );
-
-        for (final d in filtered) {
-          print(
-            "FILTRADO => "
-            "${d.device.platformName}"
-            " (${d.device.remoteId})",
-          );
-        }
-
-        if (mounted) {
-          setState(() {
-            devices = filtered;
-          });
-        }
-      },
-    );
-
-    await FlutterBluePlus.startScan(
-      timeout: const Duration(seconds: 10),
-    );
-  }
-
-  // ============================================================
-  // BLUETOOTH - CONECTAR
-  // ============================================================
-
-  Future<void> connect(BluetoothDevice device) async {
     try {
-      setState(() {
-        status = "Parando busca...";
-        scanning = false;
-      });
+      final permissionsGranted = await requestPermissions();
+      if (!permissionsGranted) {
+        if (!mounted) return;
+        setState(
+          () =>
+              status =
+                  "Permissões Bluetooth negadas. Verifique as permissões do aplicativo.",
+        );
+        return;
+      }
+
+      final supported = await FlutterBluePlus.isSupported;
+      if (!supported) {
+        if (!mounted) return;
+        setState(
+          () =>
+              status =
+                  "Este aparelho não oferece suporte a Bluetooth Low Energy.",
+        );
+        return;
+      }
 
       await FlutterBluePlus.stopScan();
-
       await scanSubscription?.cancel();
 
-      await Future.delayed(
-        const Duration(milliseconds: 500),
-      );
-
+      if (!mounted) return;
       setState(() {
-        status =
-            "Conectando em ${device.platformName}...";
+        scanning = true;
+        devices = [];
+        status = "Buscando cinta cardíaca...";
       });
 
-      await btService.connectToDevice(
+      scanSubscription = FlutterBluePlus.scanResults.listen(
+        (results) {
+          final Map<String, ScanResult> found = {};
+
+          for (final result in results) {
+            final deviceName = result.device.platformName.trim();
+            final advertisedName = result.advertisementData.advName.trim();
+            final name =
+                (deviceName.isNotEmpty ? deviceName : advertisedName)
+                    .toLowerCase();
+
+            final hasExpectedName =
+                name.contains("27451") || name.contains("hs500");
+            final advertisesHeartRate = result.advertisementData.serviceUuids
+                .any((uuid) => uuid.toString().toLowerCase().contains("180d"));
+
+            // Mantém a HS500 pelo nome ou qualquer cinta que anuncie o
+            // serviço padrão Bluetooth Heart Rate (180D).
+            if (hasExpectedName || advertisesHeartRate) {
+              found[result.device.remoteId.toString()] = result;
+            }
+          }
+
+          if (!mounted) return;
+          setState(() {
+            devices = found.values.toList();
+            if (devices.isNotEmpty) {
+              status =
+                  "${devices.length} dispositivo(s) encontrado(s). Selecione Conectar.";
+            }
+          });
+
+          print("DISPOSITIVOS COMPATÍVEIS ENCONTRADOS: ${found.length}");
+          for (final result in found.values) {
+            print(
+              "CANDIDATO => nome=${result.device.platformName} "
+              "adv=${result.advertisementData.advName} "
+              "id=${result.device.remoteId} "
+              "rssi=${result.rssi}",
+            );
+          }
+        },
+        onError: (error) {
+          print("ERRO NO STREAM DE SCAN => $error");
+          if (mounted) {
+            setState(() {
+              scanning = false;
+              status = "Erro durante a busca Bluetooth: $error";
+            });
+          }
+        },
+      );
+
+      await FlutterBluePlus.startScan(timeout: const Duration(seconds: 12));
+
+      if (!mounted) return;
+      setState(() {
+        scanning = false;
+        status =
+            devices.isEmpty
+                ? "Nenhuma cinta compatível encontrada. Verifique se ela está ligada e próxima."
+                : "${devices.length} dispositivo(s) encontrado(s). Toque em Conectar.";
+      });
+    } catch (e, stack) {
+      print("ERRO AO BUSCAR DISPOSITIVOS => $e");
+      print(stack);
+      if (!mounted) return;
+      setState(() {
+        scanning = false;
+        status = "Falha ao buscar dispositivos: $e";
+      });
+    }
+  }
+
+  Future<void> connect(BluetoothDevice device) async {
+    if (connecting || connected) return;
+
+    setState(() {
+      connecting = true;
+      scanning = false;
+      status =
+          "Preparando conexão com ${device.platformName.isNotEmpty ? device.platformName : device.remoteId}...";
+    });
+
+    try {
+      await FlutterBluePlus.stopScan();
+      await scanSubscription?.cancel();
+      scanSubscription = null;
+
+      final success = await btService.connectToDevice(
         device,
         (bpm) {
           if (!mounted) return;
-
           final timestamp = DateTime.now();
-
           setState(() {
             currentBpm = bpm;
-
             connected = true;
-
             if (collecting) {
-              // ==================================================
-              // 1. MANTÉM O ARMAZENAMENTO LOCAL EXISTENTE
-              // ==================================================
-
               heartRates.add(bpm);
               timestamps.add(timestamp);
-
-              // ==================================================
-              // 2. ENVIA PARA O BUFFER DA API
-              // ==================================================
-
               if (activeSessionId != null) {
-                addHeartRateMeasurement(
-                  bpm,
-                  timestamp,
-                );
+                addHeartRateMeasurement(bpm, timestamp);
               }
-
               status = "Coletando dados...";
             }
           });
         },
         (message) {
           if (!mounted) return;
-
           setState(() {
             status = message;
+            if (message.toLowerCase().contains("desconectado") ||
+                message.toLowerCase().startsWith("erro")) {
+              connected = false;
+            }
           });
         },
       );
-    } catch (e) {
+
+      if (!mounted) return;
       setState(() {
-        status = "Erro: $e";
+        connected = success;
+        connecting = false;
+        status =
+            success
+                ? "Cinta conectada. Aguardando leitura dos batimentos..."
+                : status;
+      });
+
+      if (!success) {
+        print("A CONEXÃO COM A CINTA NÃO FOI CONCLUÍDA.");
+      }
+    } catch (e, stack) {
+      print("ERRO AO CONECTAR => $e");
+      print(stack);
+      if (!mounted) return;
+      setState(() {
+        connecting = false;
+        connected = false;
+        status = "Erro ao conectar: $e";
       });
     }
   }
 
-  // ============================================================
-  // ADICIONAR BPM AO BUFFER
-  // ============================================================
-
-  void addHeartRateMeasurement(
-    int bpm,
-    DateTime timestamp,
-  ) {
-    heartRateBuffer.add({
-      "bpm": bpm,
-      "timestamp": timestamp.toIso8601String(),
-    });
+  void addHeartRateMeasurement(int bpm, DateTime timestamp) {
+    heartRateBuffer.add({"bpm": bpm, "timestamp": timestamp.toIso8601String()});
 
     print(
       "BUFFER HR => "
@@ -297,12 +261,9 @@ class _HeartPageState extends State<HeartPage> {
     );
 
     // Quando chegar a 5 medições,
-    // transforma em um lote e coloca na fila.
+    // cria um lote e coloca na fila.
     if (heartRateBuffer.length >= 5) {
-      final batch =
-          List<Map<String, dynamic>>.from(
-        heartRateBuffer.take(5),
-      );
+      final batch = List<Map<String, dynamic>>.from(heartRateBuffer.take(5));
 
       heartRateBuffer.removeRange(0, 5);
 
@@ -316,10 +277,6 @@ class _HeartPageState extends State<HeartPage> {
       _processHeartRateQueue();
     }
   }
-
-  // ============================================================
-  // PROCESSAR FILA DE LOTES
-  // ============================================================
 
   Future<void> _processHeartRateQueue() async {
     if (_sendingHeartRates) {
@@ -342,9 +299,6 @@ class _HeartPageState extends State<HeartPage> {
           return;
         }
 
-        // Não removemos ainda.
-        // Primeiro precisamos garantir que o servidor
-        // recebeu corretamente.
         final batch = _heartRateQueue.first;
 
         print(
@@ -357,66 +311,40 @@ class _HeartPageState extends State<HeartPage> {
           measurements: batch,
         );
 
-        // Só remove depois de o POST ter sucesso.
         _heartRateQueue.removeFirst();
 
-        print(
-          "LOTE HR ENVIADO COM SUCESSO",
-        );
+        print("LOTE HR ENVIADO COM SUCESSO");
       }
     } catch (e) {
-      print(
-        "ERRO AO ENVIAR HR => $e",
-      );
+      print("ERRO AO ENVIAR HR => $e");
 
       if (mounted) {
         setState(() {
-          status =
-              "Erro ao enviar dados: $e";
+          status = "Erro ao enviar dados: $e";
         });
       }
-
-      // O lote continua na fila.
-      rethrow;
     } finally {
       _sendingHeartRates = false;
     }
   }
 
-  // ============================================================
-  // CRIAR SESSÃO NO BACKEND
-  // ============================================================
-
-  Future<void> startSession({
-    required int userId,
-    required String mapName,
-  }) async {
+  Future<void> startSession({required String userName}) async {
     try {
       setState(() {
         status = "Criando sessão...";
       });
 
-      print(
-        "CRIANDO SESSÃO"
-      );
+      print("=================================");
+      print("CRIANDO NOVA SESSÃO");
+      print("USER NAME => $userName");
+      print("=================================");
 
-      print(
-        "USER ID => $userId"
-      );
-
-      print(
-        "MAP => $mapName"
-      );
-
-      final sessionId =
-          await apiService.createSession(
-        userId: userId,
-        mapName: mapName,
+      final sessionId = await apiService.createSession(
+        userName: nameController.text.trim(),
+        phobia: selectedFobia!,
       );
 
       activeSessionId = sessionId;
-
-      // Limpa dados antigos da coleta.
       heartRates.clear();
       timestamps.clear();
 
@@ -425,98 +353,92 @@ class _HeartPageState extends State<HeartPage> {
 
       startTime = DateTime.now();
 
+      if (!mounted) return;
+
       setState(() {
         collecting = true;
 
-        status =
-            "Coleta iniciada - sessão $sessionId";
+        status = "Coleta iniciada - sessão $sessionId";
       });
 
-      print(
-        "SESSÃO CRIADA => $sessionId",
-      );
+      print("SESSÃO CRIADA => $sessionId");
     } catch (e) {
-      print(
-        "ERRO AO CRIAR SESSÃO => $e",
-      );
+      print("ERRO AO CRIAR SESSÃO => $e");
 
       if (mounted) {
         setState(() {
-          status =
-              "Erro ao criar sessão: $e";
+          collecting = false;
+          status = "Erro ao criar sessão: $e";
         });
       }
     }
   }
 
-  // ============================================================
-  // INICIAR COLETA
-  // ============================================================
-
   Future<void> startCollection() async {
     if (!connected) {
       setState(() {
-        status =
-            "Conecte a cinta primeiro";
+        status = "Conecte a cinta primeiro";
       });
       return;
     }
 
-    // ==========================================================
-    // TEMPORÁRIO PARA TESTE
-    // ==========================================================
-    //
-    // Depois vamos substituir isso pela lógica que busca
-    // o user_id a partir do nome informado.
-    //
-    // Também vamos substituir o mapName pela origem real
-    // do mapa.
-    //
+    if (collecting || activeSessionId != null) {
+      return;
+    }
 
-    await startSession(
-      userId: 1,
-      mapName: "spider_room_01",
-    );
+    final userName = nameController.text.trim();
+
+    if (userName.isEmpty) {
+      setState(() {
+        status = "Informe o nome do usuário";
+      });
+      return;
+    }
+
+    if (selectedFobia == null) {
+      setState(() {
+        status = "Selecione a fobia";
+      });
+      return;
+    }
+
+    await startSession(userName: userName);
   }
-
-  // ============================================================
-  // PARAR COLETA
-  // ============================================================
 
   Future<void> stopCollection() async {
     if (activeSessionId == null) {
-      setState(() {
-        collecting = false;
-        status = "Coleta finalizada";
-      });
+      if (mounted) {
+        setState(() {
+          collecting = false;
+          status = "Nenhuma sessão ativa";
+        });
+      }
 
       return;
     }
 
+    // Guarda o ID da sessão atual.
     final sessionId = activeSessionId!;
 
-    setState(() {
-      collecting = false;
-      status =
-          "Enviando dados restantes...";
-    });
+    print("=================================");
+    print("PARANDO SESSÃO");
+    print("SESSION ID => $sessionId");
+    print("=================================");
+
+    if (mounted) {
+      setState(() {
+        collecting = false;
+        status = "Enviando dados restantes...";
+      });
+    }
 
     try {
-      // ==========================================================
-      // 1. ENVIA O RESTANTE DO BUFFER
-      // ==========================================================
-
       if (heartRateBuffer.isNotEmpty) {
-        final remainingBatch =
-            List<Map<String, dynamic>>.from(
-          heartRateBuffer,
-        );
+        final remainingBatch = List<Map<String, dynamic>>.from(heartRateBuffer);
 
         heartRateBuffer.clear();
 
-        _heartRateQueue.add(
-          remainingBatch,
-        );
+        _heartRateQueue.add(remainingBatch);
 
         print(
           "LOTE FINAL ADICIONADO => "
@@ -524,65 +446,56 @@ class _HeartPageState extends State<HeartPage> {
         );
       }
 
-      // ==========================================================
-      // 2. ESPERA TODOS OS LOTES SEREM ENVIADOS
-      // ==========================================================
+      if (mounted) {
+        setState(() {
+          status = "Enviando dados da sessão...";
+        });
+      }
 
       await _processHeartRateQueue();
 
-      // ==========================================================
-      // 3. FINALIZA A SESSÃO NO BACKEND
-      // ==========================================================
+      if (_heartRateQueue.isNotEmpty) {
+        throw Exception("Ainda existem dados na fila de envio.");
+      }
 
-      setState(() {
-        status =
-            "Finalizando sessão...";
-      });
+      if (mounted) {
+        setState(() {
+          status = "Finalizando sessão...";
+        });
+      }
 
-      await apiService.finishSession(
-        sessionId,
-      );
-
-      // ==========================================================
-      // 4. LIMPA A SESSÃO ATIVA
-      // ==========================================================
+      await apiService.finishSession(sessionId);
 
       activeSessionId = null;
 
       heartRateBuffer.clear();
       _heartRateQueue.clear();
 
-      setState(() {
-        status =
-            "Sessão finalizada";
-      });
-
-      print(
-        "SESSÃO FINALIZADA => $sessionId",
-      );
-    } catch (e) {
-      print(
-        "ERRO AO FINALIZAR SESSÃO => $e",
-      );
-
       if (mounted) {
         setState(() {
+          collecting = false;
           status =
-              "Não foi possível finalizar a sessão: $e";
+              "Sessão $sessionId finalizada - "
+              "aguardando próxima";
         });
       }
 
-      // IMPORTANTE:
-      // Não limpamos activeSessionId.
-      //
-      // Se houve erro no envio, a sessão continua ativa
-      // para podermos tentar novamente.
+      print("=================================");
+      print("SESSÃO FINALIZADA");
+      print("SESSION ID => $sessionId");
+      print("AGUARDANDO PRÓXIMA SESSÃO");
+      print("=================================");
+    } catch (e) {
+      print("ERRO AO FINALIZAR SESSÃO => $e");
+
+      if (mounted) {
+        setState(() {
+          collecting = false;
+          status = "Não foi possível finalizar a sessão: $e";
+        });
+      }
     }
   }
-
-  // ============================================================
-  // DESCONECTAR BLUETOOTH
-  // ============================================================
 
   Future<void> disconnect() async {
     await FlutterBluePlus.stopScan();
@@ -591,96 +504,63 @@ class _HeartPageState extends State<HeartPage> {
 
     await btService.disconnect();
 
-    setState(() {
-      connected = false;
-      scanning = false;
-      currentBpm = 0;
-      status = "Desconectado";
-    });
-  }
+    if (mounted) {
+      setState(() {
+        connected = false;
+        connecting = false;
+        scanning = false;
+        currentBpm = 0;
 
-  // ============================================================
-  // ESTATÍSTICAS
-  // ============================================================
+        status = "Desconectado";
+      });
+    }
+  }
 
   String getStats() {
     if (heartRates.isEmpty) {
       return "Sem dados";
     }
 
-    final min =
-        heartRates.reduce(
-      (a, b) => a < b ? a : b,
-    );
+    final min = heartRates.reduce((a, b) => a < b ? a : b);
 
-    final max =
-        heartRates.reduce(
-      (a, b) => a > b ? a : b,
-    );
+    final max = heartRates.reduce((a, b) => a > b ? a : b);
 
-    final avg =
-        heartRates.reduce(
-          (a, b) => a + b,
-        ) /
-        heartRates.length;
+    final avg = heartRates.reduce((a, b) => a + b) / heartRates.length;
 
-    return
-        "Min: $min | "
+    return "Min: $min | "
         "Média: ${avg.toStringAsFixed(1)} | "
         "Máx: $max";
   }
 
-  // ============================================================
-  // EXPORTAR CSV
-  // ============================================================
-
   Future<void> exportData() async {
-    if (startTime == null) return;
+    if (startTime == null) {
+      return;
+    }
 
-    final dir =
-        await getApplicationDocumentsDirectory();
+    if (heartRates.isEmpty) {
+      return;
+    }
 
-    String user =
-        nameController.text
-            .trim()
-            .toLowerCase()
-            .replaceAll(" ", "_");
+    final dir = await getApplicationDocumentsDirectory();
 
-    String section =
-        sectionController.text
-            .trim()
-            .toLowerCase()
-            .replaceAll(" ", "_");
+    final user = nameController.text.trim().toLowerCase().replaceAll(" ", "_");
 
-    String fobia =
-        selectedFobia?.trim().toLowerCase() ??
-        "fobia";
+    final fobia = selectedFobia?.trim().toLowerCase() ?? "fobia";
 
-    final file = File(
-      '${dir.path}/${user}_${section}_${fobia}.csv',
-    );
+    final file = File('${dir.path}/${user}_${fobia}.csv');
 
     String csv =
-        "participant,section,fobia,"
+        "participant,fobia,"
         "timestamp,elapsed_seconds,bpm\n";
 
-    for (
-      int i = 0;
-      i < heartRates.length;
-      i++
-    ) {
-      final timestamp =
-          timestamps[i].toIso8601String();
+    for (int i = 0; i < heartRates.length; i++) {
+      final timestamp = timestamps[i].toIso8601String();
 
       final elapsed =
-          timestamps[i]
-                  .difference(startTime!)
-                  .inMilliseconds ~/
-              1000;
+          timestamps[i].difference(startTime!).inMilliseconds ~/ 1000;
 
       csv +=
           "$user,"
-          "$section,"
           "$fobia,"
           "$timestamp,"
           "$elapsed,"
@@ -689,17 +569,20 @@ class _HeartPageState extends State<HeartPage> {
 
     await file.writeAsString(csv);
 
-    await Share.shareXFiles(
-      [XFile(file.path)],
-      text: "Batimentos - Little Fear",
-    );
+    await Share.shareXFiles([
+      XFile(file.path),
+    ], text: "Batimentos - Little Fear");
   }
 
-  // ============================================================
-  // RESET
-  // ============================================================
-
   void reset() {
+    if (collecting || activeSessionId != null) {
+      setState(() {
+        status = "Finalize a sessão antes de resetar";
+      });
+
+      return;
+    }
+
     setState(() {
       heartRates.clear();
       timestamps.clear();
@@ -715,10 +598,6 @@ class _HeartPageState extends State<HeartPage> {
     });
   }
 
-  // ============================================================
-  // DISPOSE
-  // ============================================================
-
   @override
   void dispose() {
     scanSubscription?.cancel();
@@ -728,14 +607,9 @@ class _HeartPageState extends State<HeartPage> {
     apiService.dispose();
 
     nameController.dispose();
-    sectionController.dispose();
 
     super.dispose();
   }
-
-  // ============================================================
-  // INTERFACE
-  // ============================================================
 
   @override
   Widget build(BuildContext context) {
@@ -743,10 +617,7 @@ class _HeartPageState extends State<HeartPage> {
       body: Container(
         decoration: const BoxDecoration(
           gradient: LinearGradient(
-            colors: [
-              Colors.black,
-              Colors.redAccent,
-            ],
+            colors: [Colors.black, Colors.redAccent],
             begin: Alignment.topCenter,
             end: Alignment.bottomCenter,
           ),
@@ -765,350 +636,243 @@ class _HeartPageState extends State<HeartPage> {
                 ),
               ),
 
-              Text(
-                status,
-                style: const TextStyle(
-                  color: Colors.white60,
+              const SizedBox(height: 5),
+
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 20),
+                child: Text(
+                  status,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: Colors.white60),
                 ),
               ),
 
               const SizedBox(height: 20),
 
-              // ==================================================
-              // NOME
-              // ==================================================
-
               Padding(
-                padding:
-                    const EdgeInsets.symmetric(
+                padding: const EdgeInsets.symmetric(
                   horizontal: 20,
                   vertical: 10,
                 ),
                 child: TextField(
                   controller: nameController,
-                  style: const TextStyle(
-                    color: Colors.white,
-                  ),
-                  decoration:
-                      const InputDecoration(
-                    labelText:
-                        "Nome do usuário",
-                    labelStyle:
-                        TextStyle(
-                      color: Colors.white70,
+                  enabled: !collecting,
+                  style: const TextStyle(color: Colors.white),
+                  decoration: const InputDecoration(
+                    labelText: "Nome do usuário",
+                    labelStyle: TextStyle(color: Colors.white70),
+                    hintText: "Ex.: JoaoS",
+                    hintStyle: TextStyle(color: Colors.white38),
+                    enabledBorder: UnderlineInputBorder(
+                      borderSide: BorderSide(color: Colors.white70),
                     ),
-                    enabledBorder:
-                        UnderlineInputBorder(
-                      borderSide:
-                          BorderSide(
-                        color:
-                            Colors.white70,
-                      ),
+                    focusedBorder: UnderlineInputBorder(
+                      borderSide: BorderSide(color: Colors.redAccent),
                     ),
-                    focusedBorder:
-                        UnderlineInputBorder(
-                      borderSide:
-                          BorderSide(
-                        color:
-                            Colors.redAccent,
-                      ),
+                    disabledBorder: UnderlineInputBorder(
+                      borderSide: BorderSide(color: Colors.white30),
                     ),
                   ),
                 ),
               ),
 
-              // ==================================================
-              // SEÇÃO
-              // ==================================================
-
               Padding(
-                padding:
-                    const EdgeInsets.symmetric(
+                padding: const EdgeInsets.symmetric(
                   horizontal: 20,
                   vertical: 10,
                 ),
-                child: TextField(
-                  controller:
-                      sectionController,
-                  style:
-                      const TextStyle(
-                    color: Colors.white,
-                  ),
-                  decoration:
-                      const InputDecoration(
-                    labelText: "Seção",
-                    labelStyle:
-                        TextStyle(
-                      color: Colors.white70,
-                    ),
-                    enabledBorder:
-                        UnderlineInputBorder(
-                      borderSide:
-                          BorderSide(
-                        color:
-                            Colors.white70,
-                      ),
-                    ),
-                    focusedBorder:
-                        UnderlineInputBorder(
-                      borderSide:
-                          BorderSide(
-                        color:
-                            Colors.redAccent,
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-
-              // ==================================================
-              // FOBIA
-              // ==================================================
-
-              Padding(
-                padding:
-                    const EdgeInsets.symmetric(
-                  horizontal: 20,
-                  vertical: 10,
-                ),
-                child:
-                    DropdownButtonFormField<
-                        String>(
+                child: DropdownButtonFormField<String>(
                   value: selectedFobia,
-                  dropdownColor:
-                      Colors.black87,
-                  decoration:
-                      const InputDecoration(
+                  dropdownColor: Colors.black87,
+                  decoration: const InputDecoration(
                     labelText: "Fobia",
-                    labelStyle:
-                        TextStyle(
-                      color:
-                          Colors.white70,
-                    ),
-                    enabledBorder:
-                        UnderlineInputBorder(
-                      borderSide:
-                          BorderSide(
-                        color:
-                            Colors.white70,
-                      ),
+                    labelStyle: TextStyle(color: Colors.white70),
+                    enabledBorder: UnderlineInputBorder(
+                      borderSide: BorderSide(color: Colors.white70),
                     ),
                   ),
-                  style:
-                      const TextStyle(
-                    color: Colors.white,
-                  ),
+                  style: const TextStyle(color: Colors.white),
                   items: const [
                     DropdownMenuItem(
-                      value:
-                          "aracnofobia",
-                      child:
-                          Text(
-                        "Aracnofobia",
-                      ),
+                      value: "aracnofobia",
+                      child: Text("Aracnofobia"),
                     ),
                     DropdownMenuItem(
-                      value:
-                          "acrofobia",
-                      child:
-                          Text(
-                        "Acrofobia",
-                      ),
+                      value: "acrofobia",
+                      child: Text("Acrofobia"),
                     ),
                   ],
                   onChanged:
-                      (value) {
-                    setState(() {
-                      selectedFobia =
-                          value;
-                    });
-                  },
+                      collecting
+                          ? null
+                          : (value) {
+                            setState(() {
+                              selectedFobia = value;
+                            });
+                          },
                 ),
               ),
 
-              // ==================================================
-              // DISPOSITIVOS
-              // ==================================================
+              if (!connected)
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 220),
+                  child:
+                      devices.isEmpty
+                          ? const Padding(
+                            padding: EdgeInsets.all(20),
+                            child: Text(
+                              "Nenhuma cinta listada.",
+                              style: TextStyle(color: Colors.white70),
+                            ),
+                          )
+                          : Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 16,
+                              vertical: 12,
+                            ),
+                            child: ListView.separated(
+                              shrinkWrap: true,
+                              itemCount: devices.length,
+                              separatorBuilder:
+                                  (context, index) => const SizedBox(height: 8),
+                              itemBuilder: (context, index) {
+                                final result = devices[index];
+                                final device = result.device;
 
-              Expanded(
-                child:
-                    ListView.builder(
-                  itemCount:
-                      devices.length,
-                  itemBuilder:
-                      (context, index) {
-                    final r =
-                        devices[index];
+                                final name =
+                                    device.platformName.isNotEmpty
+                                        ? device.platformName
+                                        : result
+                                            .advertisementData
+                                            .advName
+                                            .isNotEmpty
+                                        ? result.advertisementData.advName
+                                        : "Cinta cardíaca";
 
-                    return ListTile(
-                      title: Text(
-                        r.device.name
-                                .isNotEmpty
-                            ? r.device
-                                .name
-                            : "Sem nome",
-                        style:
-                            const TextStyle(
-                          color:
-                              Colors.white,
-                        ),
-                      ),
-                      subtitle:
-                          Text(
-                        r.device.id.id,
-                        style:
-                            const TextStyle(
-                          color:
-                              Colors.white60,
-                        ),
-                      ),
-                      trailing:
-                          ElevatedButton(
-                        onPressed:
-                            () => connect(
-                          r.device,
-                        ),
-                        child:
-                            const Text(
-                          "Conectar",
-                        ),
-                      ),
-                    );
-                  },
+                                return Card(
+                                  color: Colors.black.withOpacity(0.55),
+                                  child: ListTile(
+                                    leading: const Icon(
+                                      Icons.bluetooth,
+                                      color: Colors.lightBlueAccent,
+                                      size: 30,
+                                    ),
+                                    title: Text(
+                                      name,
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontWeight: FontWeight.bold,
+                                      ),
+                                    ),
+                                    subtitle: Text(
+                                      "ID: ${device.remoteId}\nSinal: ${result.rssi} dBm",
+                                      style: const TextStyle(
+                                        color: Colors.white70,
+                                      ),
+                                    ),
+                                    trailing:
+                                        connecting
+                                            ? const SizedBox(
+                                              width: 90,
+                                              child: Center(
+                                                child: SizedBox(
+                                                  width: 18,
+                                                  height: 18,
+                                                  child:
+                                                      CircularProgressIndicator(
+                                                        strokeWidth: 2,
+                                                        color: Colors.white,
+                                                      ),
+                                                ),
+                                              ),
+                                            )
+                                            : ElevatedButton(
+                                              onPressed: () => connect(device),
+                                              child: const Text("Conectar"),
+                                            ),
+                                  ),
+                                );
+                              },
+                            ),
+                          ),
+                )
+              else
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 8),
+                  child: Text(
+                    "Cinta conectada",
+                    style: TextStyle(
+                      color: Colors.white70,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
                 ),
-              ),
 
-              // ==================================================
-              // BPM
-              // ==================================================
+              BpmCard(bpm: currentBpm, compact: connected),
 
-              BpmCard(
-                bpm: currentBpm,
-              ),
-
-              const SizedBox(
-                height: 10,
-              ),
+              const SizedBox(height: 10),
 
               Text(
                 getStats(),
-                style:
-                    const TextStyle(
-                  color: Colors.white,
-                  fontSize: 16,
-                ),
+                style: const TextStyle(color: Colors.white, fontSize: 16),
               ),
 
-              const SizedBox(
-                height: 20,
-              ),
-
-              // ==================================================
-              // BOTÕES
-              // ==================================================
+              const SizedBox(height: 20),
 
               Wrap(
                 spacing: 10,
                 runSpacing: 10,
+                alignment: WrapAlignment.center,
                 children: [
-                  // Buscar
                   ElevatedButton.icon(
                     onPressed:
-                        startScan,
-                    icon: const Icon(
-                      Icons.search,
-                    ),
-                    label:
-                        const Text(
-                      "Buscar",
-                    ),
+                        (collecting || scanning || connecting || connected)
+                            ? null
+                            : startScan,
+                    icon: const Icon(Icons.search),
+                    label: const Text("Buscar"),
                   ),
 
-                  // Iniciar
                   ElevatedButton.icon(
                     onPressed:
-                        connected &&
-                                !collecting
+                        connected && !collecting && activeSessionId == null
                             ? startCollection
                             : null,
-                    icon:
-                        const Icon(
-                      Icons.play_arrow,
-                    ),
-                    label:
-                        const Text(
-                      "Iniciar",
-                    ),
+                    icon: const Icon(Icons.play_arrow),
+                    label: const Text("Iniciar"),
                   ),
 
-                  // Parar
                   ElevatedButton.icon(
                     onPressed:
-                        collecting
+                        collecting && activeSessionId != null
                             ? stopCollection
                             : null,
-                    icon:
-                        const Icon(
-                      Icons.stop,
-                    ),
-                    label:
-                        const Text(
-                      "Parar",
-                    ),
+                    icon: const Icon(Icons.stop),
+                    label: const Text("Parar"),
                   ),
 
-                  // Desconectar
+                  ElevatedButton.icon(
+                    onPressed: connected ? disconnect : null,
+                    icon: const Icon(Icons.bluetooth_disabled),
+                    label: const Text("Desconectar"),
+                  ),
+
+                  ElevatedButton.icon(
+                    onPressed: heartRates.isNotEmpty ? exportData : null,
+                    icon: const Icon(Icons.save_alt),
+                    label: const Text("Exportar"),
+                  ),
+
                   ElevatedButton.icon(
                     onPressed:
-                        connected
-                            ? disconnect
-                            : null,
-                    icon:
-                        const Icon(
-                      Icons
-                          .bluetooth_disabled,
-                    ),
-                    label:
-                        const Text(
-                      "Desconectar",
-                    ),
-                  ),
-
-                  // Exportar
-                  ElevatedButton.icon(
-                    onPressed:
-                        heartRates
-                                .isNotEmpty
-                            ? exportData
-                            : null,
-                    icon:
-                        const Icon(
-                      Icons.save_alt,
-                    ),
-                    label:
-                        const Text(
-                      "Exportar",
-                    ),
-                  ),
-
-                  // Resetar
-                  ElevatedButton.icon(
-                    onPressed: reset,
-                    icon:
-                        const Icon(
-                      Icons.refresh,
-                    ),
-                    label:
-                        const Text(
-                      "Resetar",
-                    ),
+                        !collecting && activeSessionId == null ? reset : null,
+                    icon: const Icon(Icons.refresh),
+                    label: const Text("Resetar"),
                   ),
                 ],
               ),
 
-              const SizedBox(
-                height: 20,
-              ),
+              const SizedBox(height: 20),
             ],
           ),
         ),

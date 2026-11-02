@@ -1,219 +1,153 @@
 import 'dart:async';
+
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 
 class HeartBluetoothService {
   BluetoothDevice? connectedDevice;
 
-  StreamSubscription? bpmSubscription;
-  StreamSubscription? stateSubscription;
+  StreamSubscription<List<int>>? bpmSubscription;
+  StreamSubscription<BluetoothConnectionState>? stateSubscription;
 
   int _parseHeartRate(List<int> data) {
-    if (data.length < 2) {
-      return 0;
-    }
+    if (data.length < 2) return 0;
 
     final flags = data[0];
+    final is16Bit = (flags & 0x01) != 0;
 
-    // BPM em 8 bits
-    if ((flags & 0x01) == 0) {
-      return data[1];
-    }
+    if (!is16Bit) return data[1];
+    if (data.length < 3) return 0;
 
-    // BPM em 16 bits
-    if (data.length >= 3) {
-      return (data[2] << 8) | data[1];
-    }
-
-    return data[1];
+    return (data[2] << 8) | data[1];
   }
 
-  Future<void> connectToDevice(
+  Future<bool> connectToDevice(
     BluetoothDevice device,
     Function(int bpm) onData,
     Function(String status) onStatus,
   ) async {
     try {
-      print("========================================");
-      print("INICIANDO CONEXÃO");
-      print("DEVICE: ${device.platformName}");
-      print("ID: ${device.remoteId}");
-      print("========================================");
+      print('========================================');
+      print('INICIANDO CONEXÃO BLE');
+      print('DEVICE: ${device.platformName}');
+      print('ID: ${device.remoteId}');
+      print('========================================');
 
-      onStatus("Parando scan...");
-
+      onStatus('Parando busca Bluetooth...');
       await FlutterBluePlus.stopScan();
-
-      print("SCAN PARADO");
-
       await disconnect();
 
-      print("CONEXÕES ANTERIORES ENCERRADAS");
-
-      onStatus("Conectando em ${device.platformName}...");
-
-      print("CHAMANDO device.connect()");
-
-      await device.connect(
-        timeout: const Duration(seconds: 15),
-      );
-
-      print("CONNECT OK");
-
+      onStatus('Conectando à cinta...');
+      await device.connect(timeout: const Duration(seconds: 20));
       connectedDevice = device;
+      onStatus('Bluetooth conectado. Identificando serviço cardíaco...');
 
-      onStatus("Conectado!");
-
-      stateSubscription?.cancel();
-
-      stateSubscription = device.connectionState.listen(
-        (BluetoothConnectionState state) {
-          print("BLE STATE => $state");
-
-          if (state == BluetoothConnectionState.disconnected) {
-            print("DISPOSITIVO DESCONECTOU");
-
-            connectedDevice = null;
-
-            onStatus("Dispositivo desconectado");
-          }
-        },
-      );
-
-      print("AGUARDANDO ESTABILIZAÇÃO");
-
-      await Future.delayed(
-        const Duration(seconds: 2),
-      );
-
-      print("INICIANDO discoverServices()");
+      await stateSubscription?.cancel();
+      stateSubscription = device.connectionState.listen((state) {
+        print('BLE STATE => $state');
+        if (state == BluetoothConnectionState.disconnected) {
+          connectedDevice = null;
+          bpmSubscription?.cancel();
+          bpmSubscription = null;
+          onStatus('Dispositivo desconectado');
+        }
+      });
 
       final services = await device.discoverServices();
+      print('SERVIÇOS ENCONTRADOS: ${services.length}');
 
-      print("SERVICES ENCONTRADOS: ${services.length}");
-
-      BluetoothCharacteristic? heartChar;
+      BluetoothCharacteristic? heartRateCharacteristic;
 
       for (final service in services) {
-        final serviceUuid =
-            service.uuid.toString().toLowerCase();
+        final serviceUuid = service.uuid.toString().toLowerCase();
+        print('SERVICE UUID => $serviceUuid');
 
-        print("--------------------------------");
-        print("SERVICE UUID => $serviceUuid");
-        print(
-          "CHARACTERISTICS => ${service.characteristics.length}",
-        );
-
-        // Serviço Heart Rate
-        if (serviceUuid.contains("180d")) {
-          print("SERVIÇO HEART RATE ENCONTRADO");
-
-          for (final characteristic
-              in service.characteristics) {
-            final charUuid =
+        if (serviceUuid.contains('180d')) {
+          for (final characteristic in service.characteristics) {
+            final characteristicUuid =
                 characteristic.uuid.toString().toLowerCase();
-
             print(
-              "CHAR UUID => $charUuid "
-              "notify=${characteristic.properties.notify} "
-              "read=${characteristic.properties.read} "
-              "write=${characteristic.properties.write}",
+              'CHAR UUID => $characteristicUuid '
+              'notify=${characteristic.properties.notify} '
+              'indicate=${characteristic.properties.indicate} '
+              'read=${characteristic.properties.read}',
             );
 
-            // Heart Rate Measurement
-            if (charUuid.contains("2a37")) {
-              print("2A37 ENCONTRADA");
-
-              heartChar = characteristic;
-
+            if (characteristicUuid.contains('2a37')) {
+              heartRateCharacteristic = characteristic;
               break;
             }
           }
         }
 
-        if (heartChar != null) {
-          break;
-        }
+        if (heartRateCharacteristic != null) break;
       }
 
-      if (heartChar == null) {
-        print("ERRO: NÃO ENCONTROU A 2A37");
-
-        onStatus(
-          "Característica Heart Rate não encontrada",
+      if (heartRateCharacteristic == null) {
+        throw Exception(
+          'A cinta conectou, mas não disponibilizou a característica Heart Rate (2A37).',
         );
-
-        return;
       }
 
-      print("ATIVANDO NOTIFICAÇÕES");
+      if (!heartRateCharacteristic.properties.notify &&
+          !heartRateCharacteristic.properties.indicate) {
+        throw Exception(
+          'A característica 2A37 não oferece notificações nem indicações.',
+        );
+      }
 
-      await heartChar.setNotifyValue(true);
-
-      print("NOTIFICAÇÕES ATIVADAS");
-
-      bpmSubscription?.cancel();
-
-      bpmSubscription = heartChar.lastValueStream.listen(
+      // Primeiro assina o stream; depois habilita as notificações para não
+      // perder a primeira leitura enviada pela cinta.
+      await bpmSubscription?.cancel();
+      bpmSubscription = heartRateCharacteristic.onValueReceived.listen(
         (data) {
-          print("RAW DATA => $data");
-
-          if (data.isEmpty) {
-            return;
-          }
-
-          try {
-            final bpm = _parseHeartRate(data);
-
-            print("BPM => $bpm");
-
+          print('RAW HEART RATE DATA => $data');
+          if (data.isEmpty) return;
+          final bpm = _parseHeartRate(data);
+          if (bpm > 0) {
+            print('BPM => $bpm');
             onData(bpm);
-          } catch (e, stack) {
-            print("ERRO PARSE BPM");
-            print(e);
-            print(stack);
           }
         },
-        onError: (e) {
-          print("ERRO STREAM BPM => $e");
+        onError: (error) {
+          print('ERRO NO STREAM DE BPM => $error');
+          onStatus('Erro ao receber batimentos: $error');
         },
-        onDone: () {
-          print("STREAM BPM FINALIZADA");
-        },
+        onDone: () => print('STREAM DE BPM FINALIZADA'),
       );
 
-      print("MONITOR CARDÍACO PRONTO");
+      await heartRateCharacteristic.setNotifyValue(true);
 
-      onStatus("Monitor cardíaco ativo");
-    } catch (e, stack) {
-      print("========================================");
-      print("ERRO BLE");
-      print(e);
+      print('NOTIFICAÇÕES HEART RATE ATIVADAS');
+      onStatus('Monitor cardíaco ativo. Aguardando batimentos...');
+      return true;
+    } catch (error, stack) {
+      print('========================================');
+      print('ERRO NA CONEXÃO BLE => $error');
       print(stack);
-      print("========================================");
+      print('========================================');
 
-      onStatus("Erro: $e");
+      onStatus('Erro: $error');
+      await disconnect();
+      return false;
     }
   }
 
   Future<void> disconnect() async {
     try {
-      print("DESCONECTANDO");
-
       await bpmSubscription?.cancel();
       await stateSubscription?.cancel();
-
       bpmSubscription = null;
       stateSubscription = null;
 
-      if (connectedDevice != null) {
-        await connectedDevice!.disconnect();
-      }
-
+      final device = connectedDevice;
       connectedDevice = null;
 
-      print("DESCONECTADO");
-    } catch (e) {
-      print("ERRO AO DESCONECTAR => $e");
+      if (device != null) {
+        await device.disconnect();
+      }
+      print('BLE DESCONECTADO');
+    } catch (error) {
+      print('ERRO AO DESCONECTAR => $error');
     }
   }
 }
